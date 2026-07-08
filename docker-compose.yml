@@ -1,0 +1,76 @@
+services:
+  redis:
+    image: redis:7.4-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      - POSTGRES_DB=k8s_ops_agent
+      - POSTGRES_USER=k8s_ops
+      - POSTGRES_PASSWORD=k8s_ops
+    ports:
+      - "5432:5432"
+    volumes:
+      - k8s_ops_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U k8s_ops -d k8s_ops_agent"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build: .
+    command: uvicorn k8s_ops_agent.main:app --host 0.0.0.0 --port 8000
+    environment:
+      - DATABASE_URL=postgresql+psycopg://k8s_ops:k8s_ops@postgres:5432/k8s_ops_agent
+      - TASK_BROKER_URL=redis://redis:6379/1
+      - TASK_RESULT_BACKEND=redis://redis:6379/2
+      - REDIS_URL=redis://redis:6379/0
+      - APPROVAL_TIMEOUT_SECONDS=600
+      - EXECUTION_TIMEOUT_SECONDS=30
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: celery -A k8s_ops_agent.celery_app:celery_app worker -Q k8s_ops_tasks --loglevel=info
+    environment:
+      - DATABASE_URL=postgresql+psycopg://k8s_ops:k8s_ops@postgres:5432/k8s_ops_agent
+      - TASK_BROKER_URL=redis://redis:6379/1
+      - TASK_RESULT_BACKEND=redis://redis:6379/2
+      - REDIS_URL=redis://redis:6379/0
+      - APPROVAL_TIMEOUT_SECONDS=600
+      - EXECUTION_TIMEOUT_SECONDS=30
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_started
+
+  streamlit:
+    build: .
+    command: streamlit run src/k8s_ops_agent/ui/app.py --server.port 8501 --server.address 0.0.0.0
+    environment:
+      - API_BASE=http://api:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_started
+
+volumes:
+  k8s_ops_data:
